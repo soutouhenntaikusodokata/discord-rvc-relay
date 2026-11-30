@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+node_modules/
+*.log
+*.wav
+*.mp3
+*.ogg
+*.pth
+*.onnx
+*.index
+*.safetensors
+ex/*
+!ex/.gitkeep

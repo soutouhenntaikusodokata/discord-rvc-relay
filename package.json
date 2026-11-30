@@ -1,0 +1,19 @@
+{
+  "name": "discord-rvc-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.17.0"
+  },
+  "scripts": {
+    "start": "node --env-file=.env src/bot.mjs",
+    "doctor": "node --env-file=.env src/doctor.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@discordjs/voice": "0.19.2",
+    "discord.js": "14.28.1",
+    "opusscript": "0.0.8"
+  }
+}
