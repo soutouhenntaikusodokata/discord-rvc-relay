@@ -20,11 +20,15 @@ export class LiveRelay {
     this.abort = new AbortController();
     this.dropped = 0;
     this.lastMs = null;
+    this.receivedPackets = 0;
+    this.convertedChunks = 0;
+    this.audibleChunks = 0;
   }
 
   receive(stereo) {
     if (!this.active) return;
     const mono = toMono(stereo);
+    this.receivedPackets++;
     for (let offset = 0; offset < mono.length;) {
       const size = Math.min(mono.length - offset, this.chunkBytes - this.used);
       mono.copy(this.buffer, this.used, offset, offset + size);
@@ -54,8 +58,15 @@ export class LiveRelay {
         this.waiting = null;
         const { pcm, ms } = await this.client.convert(chunk, this.abort.signal);
         if (!this.active) break;
+        this.convertedChunks++;
         this.lastMs = Math.round(ms);
         if (!pcm) continue;
+        for (let offset = 0; offset < pcm.length; offset += 2) {
+          if (Math.abs(pcm.readInt16LE(offset)) >= 128) {
+            this.audibleChunks++;
+            break;
+          }
+        }
         const stereo = toStereo(pcm, this.outputGain);
         for (let i = 0; i < stereo.length; i += STEREO_FRAME) {
           this.output.push(stereo.subarray(i, i + STEREO_FRAME));

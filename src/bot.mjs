@@ -254,6 +254,7 @@ function start(config) {
         case "status":
           reply = `接続: ${connection?.state.status ?? "未接続"} / 音声: ${relay ? "変換中" : exPlaying ? "EX再生中" : "停止"}` +
             `\nRVCの直近の処理時間: ${relay?.lastMs ?? "未計測"}${relay?.lastMs == null ? "" : " ms"}（携帯回線の遅延は含まない）` +
+            (relay ? `\n受信パケット: ${relay.receivedPackets} / 変換応答: ${relay.convertedChunks} / 音量が検出された変換: ${relay.audibleChunks}` : "") +
             (relay ? `\n遅延で破棄したデータ（入力チャンク・出力フレームの合計）: ${relay.dropped}` : "") +
             (lastFailure ? `\n前回停止: ${lastFailure}` : "");
           break;

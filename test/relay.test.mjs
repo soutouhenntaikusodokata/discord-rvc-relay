@@ -97,6 +97,9 @@ test("relay bounds waiting chunks, preserves mono/stereo conversion, and discard
   requests[0].resolve({ pcm: changed, ms: 20 });
   await flush();
   assert.equal(relay.frame().readInt16LE(0), 456);
+  assert.equal(relay.receivedPackets, 3);
+  assert.equal(relay.convertedChunks, 1);
+  assert.equal(relay.audibleChunks, 1);
   assert.equal(requests.length, 2);
   relay.close();
   assert.equal(requests[1].signal.aborted, true);
