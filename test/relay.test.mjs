@@ -7,7 +7,7 @@ import { AudioPlayerStatus, StreamType, createAudioPlayer, createAudioResource, 
 import { Readable } from "node:stream";
 import { readConfig } from "../src/config.mjs";
 import { RvcClient, checkRvcInfo } from "../src/rvc.mjs";
-import { MONO_FRAME, STEREO_FRAME, parseWav, toMono, toStereo } from "../src/audio.mjs";
+import { MONO_FRAME, STEREO_FRAME, createLiveOpusStream, parseWav, toMono, toStereo } from "../src/audio.mjs";
 import { LiveRelay } from "../src/live.mjs";
 
 const valid = {
@@ -99,13 +99,76 @@ test("relay bounds waiting chunks, preserves mono/stereo conversion, and discard
   assert.equal(relay.frame().readInt16LE(0), 456);
   assert.equal(relay.receivedPackets, 3);
   assert.equal(relay.convertedChunks, 1);
-  assert.equal(relay.audibleChunks, 1);
+  // One small click in a chunk does not count as a voiced chunk.
+  assert.equal(relay.audibleChunks, 0);
   assert.equal(requests.length, 2);
   relay.close();
   assert.equal(requests[1].signal.aborted, true);
   requests[1].resolve({ pcm: changed, ms: 20 });
   await flush();
   assert.equal(relay.frame().readInt16LE(0), 0);
+});
+
+test("live output keeps one Opus packet ready and can catch up without a producer timer", async (t) => {
+  let reads = 0;
+  let allowed = true;
+  const source = createLiveOpusStream(() => {
+    reads++;
+    return allowed ? Buffer.alloc(STEREO_FRAME, 12) : null;
+  });
+  t.after(() => source.destroy());
+  const codec = new OpusScript(48000, 2, OpusScript.Application.VOIP);
+  t.after(() => codec.delete());
+  const resource = createAudioResource(source, { inputType: StreamType.Opus, silencePaddingFrames: 0 });
+  source.read(0);
+  await flush();
+  assert.equal(reads, 1);
+  for (let i = 0; i < 12; i++) {
+    const packet = resource.read();
+    assert.ok(packet);
+    assert.equal(codec.decode(packet).length, STEREO_FRAME);
+  }
+  assert.ok(reads <= 13);
+  allowed = false;
+  resource.read(); // consume at most the one prefetched frame
+  assert.equal(resource.read(), null);
+});
+
+test("a short packet gap preserves the chunk, then silence releases just the voiced RVC tail", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const inputs = [];
+  const tone = Buffer.alloc(MONO_FRAME, 6);
+  const rvc = { convert: async (pcm) => {
+    inputs.push(pcm);
+    const output = Buffer.from(pcm);
+    if (inputs.length === 2) tone.copy(output);
+    return { pcm: output, ms: 10 };
+  } };
+  const relay = new LiveRelay(rvc, 500, () => assert.fail("Unexpected error"));
+  t.after(() => relay.close());
+  const packet = toStereo(tone);
+  for (let i = 0; i < 5; i++) relay.receive(packet);
+  t.mock.timers.tick(100);
+  assert.equal(inputs.length, 0);
+  for (let i = 0; i < 20; i++) relay.receive(packet);
+  await flush();
+  assert.deepEqual(inputs[0], Buffer.alloc(25 * MONO_FRAME, 6));
+  t.mock.timers.tick(80);
+  await flush();
+  assert.equal(inputs.length, 2);
+  assert.deepEqual(inputs[1], Buffer.alloc(25 * MONO_FRAME));
+  for (let i = 0; i < 26; i++) assert.deepEqual(relay.frame(), packet);
+  assert.deepEqual(relay.frame(), Buffer.alloc(STEREO_FRAME));
+  assert.equal(relay.audibleInputPackets, 25);
+  assert.equal(relay.audibleChunks, 1);
+  assert.equal(relay.audiblePlayedFrames, 26);
+  assert.equal(relay.dropped, 0);
+  t.mock.timers.tick(2000);
+  assert.equal(inputs.length, 2);
+  relay.receive(packet);
+  relay.close();
+  t.mock.timers.tick(2000);
+  assert.equal(inputs.length, 2);
 });
 
 test("VCClient v2 negotiates its chunk size and validates binary conversion", async (ctx) => {

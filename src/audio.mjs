@@ -1,9 +1,33 @@
 import { open, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { Readable } from "node:stream";
+import OpusScript from "opusscript";
 
 export const STEREO_FRAME = 3840; // 20 ms at 48 kHz, two signed 16-bit channels.
 export const MONO_FRAME = STEREO_FRAME / 2;
 export class ClipError extends Error {}
+
+// Discord's player requests one Opus packet every 20 ms. Keeping a single packet
+// ahead avoids both a competing timer and an encoder full of pre-buffered silence.
+export function createLiveOpusStream(nextFrame) {
+  const encoder = new OpusScript(48000, 2, OpusScript.Application.AUDIO);
+  return new Readable({
+    objectMode: true,
+    highWaterMark: 1,
+    read() {
+      try {
+        const pcm = nextFrame();
+        this.push(pcm ? encoder.encode(pcm, 960) : null);
+      } catch (error) {
+        this.destroy(error);
+      }
+    },
+    destroy(error, done) {
+      encoder.delete();
+      done(error);
+    },
+  });
+}
 
 const MAX_EX_BYTES = 48000 * 4 * 10 + 4096;
 const CLIP_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;

@@ -1,4 +1,4 @@
-import { PassThrough, Readable } from "node:stream";
+import { Readable } from "node:stream";
 import { ChannelType, Client, Events, GatewayIntentBits, MessageFlags, SlashCommandBuilder } from "discord.js";
 import {
   AudioPlayerStatus, EndBehaviorType, NoSubscriberBehavior, StreamType,
@@ -7,10 +7,20 @@ import {
 import OpusScript from "opusscript";
 import { readConfig } from "./config.mjs";
 import { RvcClient, RvcError } from "./rvc.mjs";
-import { ClipError, STEREO_FRAME, listClips, loadClip } from "./audio.mjs";
+import { ClipError, MONO_FRAME, STEREO_FRAME, createLiveOpusStream, listClips, loadClip } from "./audio.mjs";
 import { LiveRelay } from "./live.mjs";
 
 class CommandError extends Error {}
+
+function audioStatus(relay) {
+  const db = (value) => Number.isFinite(value) ? Math.round(value) + " dBFS" : "未検出";
+  return [
+    `受信 ${relay.receivedPackets} パケット（有音 ${relay.audibleInputPackets}）／変換 ${relay.convertedChunks} 回（有音 ${relay.audibleChunks}）／再生に渡した有音 ${relay.audiblePlayedFrames} フレーム`,
+    `最大音量（RMS） 入力 ${db(relay.maxInputDb)} ／ 変換後 ${db(relay.maxConvertedDb)} ／ 再生 ${db(relay.maxPlayedDb)}`,
+    `遅延で破棄　入力 ${relay.droppedInputChunks} チャンク ／ 出力 ${relay.droppedOutputFrames} フレーム（各20 ms）`,
+    `RVCの直近の処理時間　${relay.lastMs == null ? "未計測" : relay.lastMs + " ms"}（通信時間は別）`,
+  ].join("\n");
+}
 
 const command = new SlashCommandBuilder().setName("voice").setDescription("自分の声をRVCで変換・EX再生");
 for (const [name, description] of Object.entries({
@@ -35,17 +45,19 @@ function start(config) {
   let decoder;
   let audioStream;
   let relay;
-  let clock;
   let guard;
   let guardBusy = false;
   let exPlaying = false;
   let lastFailure = "";
+  let previousAudio = "";
+  let preparation;
   let epoch = 0;
 
   function stopAudio() {
     epoch++;
-    clearInterval(clock);
     clearInterval(guard);
+    preparation?.controller.abort();
+    if (relay) previousAudio = audioStatus(relay);
     relay?.close();
     relay = undefined;
     capture?.destroy();
@@ -129,6 +141,20 @@ function start(config) {
     const settings = await rvc.check();
     if (id !== epoch) throw new CommandError("開始は取り消されました。");
     requireReady();
+    const chunkMs = settings.chunkMs ?? config.chunkMs;
+    // Discard residual audio in the local converter before opening a new session.
+    if (preparation) await preparation.done.catch(() => {});
+    if (id !== epoch) throw new CommandError("開始は取り消されました。");
+    const controller = new AbortController();
+    const pending = { controller, done: rvc.convert(Buffer.alloc(MONO_FRAME * (chunkMs / 20)), controller.signal) };
+    preparation = pending;
+    try {
+      await pending.done;
+    } finally {
+      if (preparation === pending) preparation = undefined;
+    }
+    if (id !== epoch) throw new CommandError("開始は取り消されました。");
+    requireReady();
     lastFailure = "";
     const fail = (message) => {
       if (id !== epoch) return;
@@ -137,7 +163,7 @@ function start(config) {
       console.warn(message);
     };
     relay = new LiveRelay(
-      rvc, settings.chunkMs ?? config.chunkMs,
+      rvc, chunkMs,
       () => fail("RVC変換に失敗したため停止しました。VCClientを確認して /voice on で再開してください。"),
       config.outputGainDb,
     );
@@ -155,15 +181,16 @@ function start(config) {
     });
     capture.on("error", () => fail("Discordの音声受信が止まりました。"));
     capture.on("end", () => fail("Discordの音声受信が終了しました。"));
-    audioStream = new PassThrough({ highWaterMark: 2 * STEREO_FRAME });
-    player.play(createAudioResource(audioStream, { inputType: StreamType.Raw, silencePaddingFrames: 0 }));
-    clock = setInterval(() => {
+    audioStream = createLiveOpusStream(() => {
+      if (id !== epoch) return null;
       if (!privateRoom(room)) {
+        lastFailure = "専用VCの参加者または公開範囲が変わったため停止しました。";
         leave();
-      } else if (audioStream && !audioStream.writableNeedDrain) {
-        audioStream.write(relay.frame());
+        return null;
       }
-    }, 20);
+      return relay.frame();
+    });
+    player.play(createAudioResource(audioStream, { inputType: StreamType.Opus, silencePaddingFrames: 0 }));
     guard = setInterval(async () => {
       if (id !== epoch || guardBusy) return;
       guardBusy = true;
@@ -253,9 +280,7 @@ function start(config) {
         }
         case "status":
           reply = `接続: ${connection?.state.status ?? "未接続"} / 音声: ${relay ? "変換中" : exPlaying ? "EX再生中" : "停止"}` +
-            `\nRVCの直近の処理時間: ${relay?.lastMs ?? "未計測"}${relay?.lastMs == null ? "" : " ms"}（携帯回線の遅延は含まない）` +
-            (relay ? `\n受信パケット: ${relay.receivedPackets} / 変換応答: ${relay.convertedChunks} / 音量が検出された変換: ${relay.audibleChunks}` : "") +
-            (relay ? `\n遅延で破棄したデータ（入力チャンク・出力フレームの合計）: ${relay.dropped}` : "") +
+            (relay ? `\n${audioStatus(relay)}` : previousAudio ? `\n直前の変換\n${previousAudio}` : "\nこのBotの起動後、まだ変換していません。") +
             (lastFailure ? `\n前回停止: ${lastFailure}` : "");
           break;
         default: reply = "不明な操作です。";
