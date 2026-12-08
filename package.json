@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node --env-file=.env src/bot.mjs",
     "doctor": "node --env-file=.env src/doctor.mjs",
+    "invite": "node --env-file=.env src/invite.mjs",
     "test": "node --test"
   },
   "dependencies": {

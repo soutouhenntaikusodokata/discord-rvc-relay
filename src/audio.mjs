@@ -62,7 +62,7 @@ export function toStereo(mono, gain = 1) {
   return stereo;
 }
 
-export function parseWav(wav) {
+export function parseWav(wav, maxSeconds = 10) {
   if (wav.length < 12 || wav.toString("ascii", 0, 4) !== "RIFF" ||
       wav.toString("ascii", 8, 12) !== "WAVE" || wav.readUInt32LE(4) + 8 !== wav.length) {
     throw new ClipError("正しい WAV ファイルを指定してください。");
@@ -89,8 +89,8 @@ export function parseWav(wav) {
     throw new ClipError("EX は PCM 16-bit、48 kHz、モノラルまたはステレオの WAV にしてください。");
   }
   if (!pcm?.length || pcm.length % (2 * format.channels) !== 0 ||
-      pcm.length > 48000 * 2 * format.channels * 10) {
-    throw new ClipError("EX は 10 秒以内にしてください。");
+      pcm.length > 48000 * 2 * format.channels * maxSeconds) {
+    throw new ClipError(`音声は ${maxSeconds} 秒以内にしてください。`);
   }
   const stereo = format.channels === 1 ? toStereo(pcm) : pcm;
   const padded = Buffer.alloc(Math.ceil(stereo.length / STEREO_FRAME) * STEREO_FRAME);

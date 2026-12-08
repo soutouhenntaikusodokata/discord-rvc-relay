@@ -71,6 +71,7 @@ export class RvcClient {
   constructor(baseUrl) {
     this.baseUrl = baseUrl;
     this.timestamp = Date.now();
+    this.completedConversions = 0;
   }
 
   async check() {
@@ -104,7 +105,9 @@ export class RvcClient {
     if (this.inFlight) throw new Error("直前の変換がまだ終わっていません。");
     this.inFlight = true;
     try {
-      return await (this.api === "modern" ? this.requestModern(input, signal) : this.request(input, signal));
+      const result = await (this.api === "modern" ? this.requestModern(input, signal) : this.request(input, signal));
+      this.completedConversions++;
+      return result;
     } finally {
       this.inFlight = false;
     }
@@ -142,7 +145,7 @@ export class RvcClient {
     }
     const body = new FormData();
     body.set("waveform", new Blob([waveform]), "chunk.bin");
-    const timeout = AbortSignal.timeout(1500);
+    const timeout = AbortSignal.timeout(this.completedConversions < 3 ? 10000 : 1500);
     const response = await fetch(new URL("/api/voice-changer/convert_chunk", this.baseUrl), {
       method: "POST", redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: { "x-timestamp": timestamp }, body,

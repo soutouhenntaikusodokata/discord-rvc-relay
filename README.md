@@ -1,92 +1,90 @@
 # Discord RVC Relay
 
-iPhoneなどから非公開のDiscordボイスチャンネルに入り、Windows PCで自分の声をRVC変換して、Botの声として同じチャンネルへ返す試作品です。PC側の仮想マイクは不要です。EXボイスも同じBotからワンショットで再生できます。
+DiscordのVCにいる人間全員の声を、PC上のRVCにまとめて送り、Botの声として同じVCへ返します。文章の読み上げとEXボイス再生にも対応します。PC側の仮想マイクは不要です。
 
-現在の対象は **1台のPC、1つの非公開VC、1人の利用者**です。Botと設定したユーザー以外が入ると停止して退出します。この制限は、第三者の音声を意図せず扱わないためのものです。
+- 入退室に追従し、同時に話した声は混ぜてから1つのRVCモデルへ通します。Botの音声は変換入力から除きます。
+- 読み上げはVOICEVOX単体、またはVOICEVOXで作った声を現在のRVCモデルへ変換します。
+- 複数サーバーへの招待とサーバー別設定に対応します。同時接続は8サーバーまでです。
+- **VCClientを共有するため、リアルタイム変換は全サーバーで同時に1つのVCだけ**です。文章の音声生成もPC全体で順番に処理します。
+- 同じVCには元の発言とBotの変換声の両方が届きます。元の声を消す機能はありません。
 
-初めて試すときは [動作確認手順](H_動作確認手順.md) に沿って、iPhoneでテスト音の再生、RVC変換、停止を順に確認できます。
+[操作と動作確認](H_動作確認手順.md) ／ [仕組み・確認済みの範囲](H_仕組みと動作状況.md)
 
-利用者向けには [仕組みと動作状況](H_仕組みと動作状況.md) に、音声の流れと現在の試作状況をまとめています。
+## PC側の準備
 
-## 1. PCでRVCの準備
+Node.js 24.17以降、[w-okada VCClient](https://github.com/w-okada/voice-changer)のRVC対応Windows版、文章読み上げ用のVOICEVOX Engineを用意します。モデルと音声素材は同梱しません。
 
-- Node.js 24.17以降を用意します。
-- [w-okada VCClient](https://github.com/w-okada/voice-changer) のうち、**RVC対応と案内されているWindows版**を起動し、利用できるRVCモデルを選びます。配布版や設定によって互換性が異なります。RVCや声モデルは同梱していません。
-- VCClientの入出力を **48,000 Hz** にします。**Server Audio、パススルー、録音、音声ブロードキャストをオフ**にします。Botはループバック上で、VCClient v2のチャンク変換APIと、従来の `/info`・`/test` に対応しています。VCClientの管理画面をインターネットへ公開したり、ルーターでポート転送したりする必要はありません。
-- 手元で音が出ることを確認したら、VCClient自身のマイク変換を停止しておきます。Botと同時に音声を渡すと、変換器の前後の音が混ざる可能性があります。試用中は別クライアントからVCClientの設定やモデルを変更しないでください。
+VCClientは48 kHz、RVCモデル選択済み、録音・パススルー・Server Audio・ブロードキャストをオフにします。VCClient自身のマイク変換も停止し、Botだけが変換要求を送る状態にします。HTTPの待受先は127.0.0.1に限定します。ポート開放は不要です。
 
-## 2. Discordに自分専用のBotとVCを作る
+VOICEVOXアプリを起動するか、Windowsにインストール済みなら付属の Start-Voicevox.cmd でEngineだけを起動できます。既定の接続先は http://127.0.0.1:50021 です。既定話者の表記は「VOICEVOX:ずんだもん」です。RVC経由でもVOICEVOXを使用します。
 
-1. [Discord Developer Portal](https://discord.com/developers/applications) の **New Application** で、この試作用のアプリを新規作成します。
-2. **Bot** ページでトークンを取得します。トークンは**パスワード相当**です。後述のPC上の `.env` にだけ貼ります。チャット、スクリーンショット、GitHubに載せないでください。漏れた場合はポータルで再発行します。
-3. **Installation** または **OAuth2 → URL Generator** でサーバーへの招待リンクを作成します。スコープは `bot` と `applications.commands`、Botの権限は **View Channel / Connect / Speak**。管理者権限や特権インテントは不要です。テスト用サーバーを1つ選び、Botを招待します。
-4. テストサーバーに通常のボイスチャンネルを作ります。チャンネルの権限で **@everyoneの「チャンネルを見る」を拒否**し、自分とBotだけに閲覧・接続を許可します。Botには発言も許可します。管理権限を持つ人などが参加した場合も、Botは停止します。
-5. Discordで **設定 → 詳細設定 → 開発者モード** をオンにします。サーバー、専用VC、自分のユーザー名を右クリックしてそれぞれのIDをコピーします。
-
-## 3. Windowsで起動する
-
-リポジトリを開き、PowerShellで以下を実行します。
+専用のBotアプリを[Developer Portal](https://discord.com/developers/applications)で作成し、トークンをPC上の .env に設定します。通常投稿も自動で読む場合は、Botページの **Privileged Gateway Intents → Message Content Intent** をオンにして保存し、Botを再起動します。オフでも /tts say と音声変換は使えます。
 
 ```powershell
 npm ci
 Copy-Item .env.example .env
 notepad .env
-```
-
-既存の `.env` がある場合はコピーせず、編集だけします。手順2の値を設定してください。
-
-| 項目 | 入れるもの |
-|---|---|
-| `DISCORD_TOKEN` | Developer PortalのBotトークン |
-| `DISCORD_GUILD_ID` | テストサーバーのID |
-| `DISCORD_VOICE_CHANNEL_ID` | 非公開VCのID |
-| `DISCORD_OWNER_ID` | あなたのユーザーID |
-| `RVC_URL` | PC内のVCClientのHTTPアドレス。例：`http://127.0.0.1:18888` |
-| `RVC_CHUNK_MS` | 旧API用。最初は100。v2では選択したモデルが要求する処理単位を自動使用します。 |
-| `RVC_OUTPUT_GAIN_DB` | 変換後の声が小さいときの音量補正。既定は0。0〜12 dB。EXの音量は別です。 |
-
-```powershell
 npm run doctor
 npm start
 ```
 
-`doctor` はDiscordに接続せず、OpusとローカルVCClientの設定を確認します。2回目からはプロジェクト内の `Start-Bot.cmd` を開いても起動できます。起動したBotを止めるにはターミナルで `Ctrl+C`。秘密情報を端末に表示する機能はありません。
+既存の .env は上書きしないでください。2回目以降は Start-Bot.cmd でも起動できます。
 
-## 4. iPhoneで使う
-
-1. iPhoneのDiscordで専用VCに入り、最初はイヤホンで試します。
-2. 同じサーバーのテキスト欄で `/voice join`。この時点ではBotはマイクを購読しません。
-3. `/voice on` を実行し、iPhoneのマイクをオンにして短く話します。声の戻りを確認したら `/voice off`。
-4. Wi-Fiを切って携帯回線で同じ試験を行います。左右の音声経路が想定どおりなら、有線スピーカーを小音量で試します。手元でのマイクミュートもすぐ使えるようにします。
-
-| コマンド | 動作 |
+| 設定 | 内容 |
 |---|---|
-| `/voice join` | 専用VCに接続。変換はまだオフ |
-| `/voice on` | 現在選択しているRVCモデルで変換開始 |
-| `/voice off` | 変換とEX再生を停止、待機中の音声も破棄 |
-| `/voice status` | 接続状態と、受信・変換・再生の音量、処理時間、破棄数を表示。停止後もBotを再起動するまで直前の値を確認できる |
-| `/voice list` | EXのファイル名を確認 |
-| `/voice ex clip:hello` | `ex/hello.wav` を1回再生。LIVEは停止し、再開は `/voice on` |
-| `/voice leave` | 停止して専用VCから退出 |
+| DISCORD_TOKEN | 必須。Botのトークン。GitHubやチャットへ載せない |
+| RVC_URL | 既定 http://127.0.0.1:18888 |
+| VOICEVOX_URL | 既定 http://127.0.0.1:50021 |
+| VOICEVOX_SPEAKER | 既定3。ずんだもん・ノーマル |
+| RVC_CHUNK_MS | 旧API向け60～200 ms、20 ms刻み。v2はモデルの値を使用 |
+| RVC_OUTPUT_GAIN_DB | RVC後の音量補正0～12 dB、既定0 |
+| DISCORD_GUILD_ID / DISCORD_VOICE_CHANNEL_ID / DISCORD_OWNER_ID | 旧設定との互換用。新規設定では不要。OWNER_IDによる1人限定は廃止 |
 
-EXは `ex/` に **48 kHz、PCM 16-bit、モノラルまたはステレオ、10秒以内のWAV** を置きます。ファイル名は英数字・ハイフン・アンダースコアで、例は `hello.wav`。回線が落ちたときのため、会場に流せる音声はiPhoneにもローカル保存しておくと再生できます。収録済みの台詞や音声モデルは、用途に応じて権利を確認してください。
+## 招待と操作
 
-## トラブル時
+PCで npm run invite を実行すると招待リンクが表示されます。既存サーバーでは /voice invite も使えます。サーバー管理権限を持つ人がインストールしてください。
 
-- **コマンドが出ない**：ターミナルの「準備完了」、Botの招待スコープ、サーバーIDを確認します。
-- **入れない**：自分が設定したVCにいるか、VCが非公開か、他の人やBotがいないかを確認します。
-- **音が戻らないとき**は、一文話してから `/voice status` を開きます。「未接続」なら `/voice join` → `/voice on`。「変換中」で受信の有音数が0ならマイクとミュートを、入力に音があり変換後だけ静かならVCClientのモデルと入力設定を確認します。再生の有音数も増えていれば、DiscordのBot個別音量とイヤホン・スピーカーの出力先を確認します。
-- **音がぶつ切り**：VCClientの処理時間と破棄数を確認し、まずローカルでRVCの設定を見直します。旧APIの場合は `RVC_CHUNK_MS` を増やしてBotを再起動し、音切れと遅れを比較します。v2の処理単位は選択したモデルに依存します。
-- **本番前**：自分の声がスピーカーに戻るまでの時間、同じセリフが何度も回り込まないか、`/voice off` が効くかを、実際の機材と回線で確認します。
+招待で求める権限は「チャンネルを見る・メッセージを送信・接続・発言」です。Administratorは要求しません。チャンネル独自の拒否設定は管理者が別途調整します。
 
-## データと公開
+1. 管理者が /voice setup text:#読み上げ vc:ボイスチャンネル を実行します。VC付属チャットをtextに選んでも構いません。
+2. 設定VCに入り /voice join でBotを呼びます。
+3. 全員の声を変換するなら /voice on。参加者ごとの操作は不要です。
+4. 文章を読むなら設定textで /tts say text:こんにちは。LIVE中は先に /voice off で止めます。
 
-- Botは指定された本人だけの音声を処理し、音声をファイルに保存しません。Discordを経由する通信と、手元のPCでの変換が発生します。VCClientは `127.0.0.1` にだけバインドし、録音はオフにします。Botは開始時と動作中にVCClientの設定を点検し、不適合を検出すると停止します。試験中は他のアプリやブラウザーからVCClientの設定を変えないでください。
-- `.env`、モデル、音声素材は `.gitignore` に設定済みです。公開前に `git status` と `git diff --cached` を確認してください。
-- 同じVCの他の人に対して元の発言を置き換える機能はありません。公開する場合も、Botアカウントを使い、対応する音声ライブラリとDiscordの規約を確認します。
-- `npm test` はWindows上でも動くローカル検査です。実際のDiscordと声モデルを使った試験は別途必要です。
-- 音声変換はPC上の [VCClient](https://github.com/w-okada/voice-changer) のHTTP APIを使用します。音声の受信は [discord.js voice](https://discord.js.org/docs/packages/voice/0.19.2) の機能で、Discordの仕様変更に対する安定性は保証されていません。
+| コマンド | 動作・操作できる人 |
+|---|---|
+| /voice setup | 管理者がtextとVCを設定。保存時に接続・再生を終了 |
+| /voice join | 設定VCの参加者がBotを呼ぶ。まだ受信しない |
+| /voice on | 呼び出した人か管理者が、VCの人間全員の変換を開始 |
+| /voice off | 呼び出した人か管理者が再生・変換・待ちを停止 |
+| /voice leave | 呼び出した人か管理者が退出させる |
+| /voice status | VC参加者が接続・受信・変換・有音出力・待ち件数を確認 |
+| /voice invite | 管理者が必要権限付き招待リンクを表示 |
+| /voice list、/voice ex clip:名前 | EX一覧・再生。LIVE中は先に停止する |
+| /tts say text:文章 | 同じVCの参加者が、設定textから読み上げを追加 |
+| /tts on、/tts off | 管理者が通常投稿の自動読み上げを設定 |
+| /tts mode voice:rvc または voicevox | 管理者が読み上げの声を設定 |
+
+/tts on/off/mode の設定保存でも接続を終了するため、設定後は /voice join で呼び直します。自動読み上げは指定textに投稿した、同じVCの人の発言だけを読みます。VCの全聴取者にtextの閲覧権限がある場合に限ります。他Botも聴取者として権限確認します。
+
+## 制限と保護
+
+変換中はVCチャットへ全員変換中と表示します。後から入った人も対象です。参加者がいなくなると退出します。Botは音声をファイルに保存しません。Discordを経由する通信と、ホストPC内での処理が発生します。
+
+読み上げは120文字、生成音声20秒以内、待ちはサーバー別5件・PC全体の音声生成待ちは8件までです。LIVEと同じVCで読み上げ・EXを同時使用できません。別VCのLIVEが変換機を使用中の場合、RVC読み上げも使用中として失敗します。
+
+停止後に古い変換結果を再生せず、処理中の要求が終わるまで変換機を次へ渡しません。変換要求の失敗後はVCClientを確認し、Botを再起動します。サーバー設定は data/guilds.json に保存します。
+
+読み上げ前後でキャッシュ上の閲覧権限を確認し、検知したチャンネル・ロール変更では停止します。全ての権限変更を瞬時に検出する保証はありません。読み上げ元とVCは同じ参加者が閲覧できる組み合わせにしてください。
+
+EXは ex/ に48 kHz・PCM 16-bit・10秒以内のWAVを置きます。ファイル名は英数字・ハイフン・アンダースコアを使用します。例は hello.wav です。
+
+## 確認と公開
+
+npm test はローカル自動検査、npm run doctor はOpus・VCClient・VOICEVOXの点検です。実Discordの複数人発話や回線遅延の確認とは別です。音声受信はDiscordの仕様変更の影響を受けます。
+
+.env、data/、ログ、モデル、音声素材はGit対象から除外しています。公開前に差分を確認してください。声モデル・原音・EX・VOICEVOX各話者の利用条件はそれぞれに従ってください。Botの公開は声モデルの再配布を意味しません。
 
 ## ライセンス
 
-このリポジトリの自作コードは、PolyForm Noncommercial 1.0.0の条件で非営利利用・改変・再配布できます。VCClient、依存ライブラリ、声モデル、音声素材にはそれぞれの条件が適用されます。[LICENSE](LICENSE)
+自作コードはPolyForm Noncommercial 1.0.0です。条件は[LICENSE](LICENSE)を参照してください。VCClient・VOICEVOX・依存ライブラリ・声モデル・音声素材にはそれぞれの条件が適用されます。

@@ -1,323 +1,156 @@
-import { Readable } from "node:stream";
-import { ChannelType, Client, Events, GatewayIntentBits, MessageFlags, SlashCommandBuilder } from "discord.js";
-import {
-  AudioPlayerStatus, EndBehaviorType, NoSubscriberBehavior, StreamType,
-  VoiceConnectionStatus, createAudioPlayer, createAudioResource, entersState, joinVoiceChannel,
-} from "@discordjs/voice";
-import OpusScript from "opusscript";
+import { ChannelType, Client, Events, GatewayIntentBits, MessageFlags, REST, Routes } from "discord.js";
 import { readConfig } from "./config.mjs";
-import { RvcClient, RvcError } from "./rvc.mjs";
-import { ClipError, MONO_FRAME, STEREO_FRAME, createLiveOpusStream, listClips, loadClip } from "./audio.mjs";
-import { LiveRelay } from "./live.mjs";
+import { Converter } from "./converter.mjs";
+import { SpeechService, speechText } from "./speech.mjs";
+import { SettingsStore } from "./settings.mjs";
+import { GuildSession, CommandError, isManager } from "./guild-session.mjs";
+import { commands, inviteUrl, canReadToRoom } from "./commands.mjs";
+import { listClips, loadClip } from "./audio.mjs";
 
-class CommandError extends Error {}
-
-function audioStatus(relay) {
-  const db = (value) => Number.isFinite(value) ? Math.round(value) + " dBFS" : "未検出";
-  return [
-    `受信 ${relay.receivedPackets} パケット（有音 ${relay.audibleInputPackets}）／変換 ${relay.convertedChunks} 回（有音 ${relay.audibleChunks}）／再生に渡した有音 ${relay.audiblePlayedFrames} フレーム`,
-    `最大音量（RMS） 入力 ${db(relay.maxInputDb)} ／ 変換後 ${db(relay.maxConvertedDb)} ／ 再生 ${db(relay.maxPlayedDb)}`,
-    `遅延で破棄　入力 ${relay.droppedInputChunks} チャンク ／ 出力 ${relay.droppedOutputFrames} フレーム（各20 ms）`,
-    `RVCの直近の処理時間　${relay.lastMs == null ? "未計測" : relay.lastMs + " ms"}（通信時間は別）`,
-  ].join("\n");
-}
-
-const command = new SlashCommandBuilder().setName("voice").setDescription("自分の声をRVCで変換・EX再生");
-for (const [name, description] of Object.entries({
-  join: "専用通話にBotを呼ぶ（変換はオフ）",
-  on: "自分の声の変換を始める",
-  off: "変換とEXを今すぐ停止する",
-  status: "接続と処理時間を表示する",
-  list: "EXボイスのファイル名を確認する",
-  leave: "音声を止めてBotを退出させる",
-})) command.addSubcommand((sub) => sub.setName(name).setDescription(description));
-command.addSubcommand((sub) => sub.setName("ex").setDescription("指定したEXを一度だけ流す（LIVEは停止）")
-  .addStringOption((arg) => arg.setName("clip").setDescription("例: hello（拡張子なし）")
-    .setMinLength(1).setMaxLength(32).setRequired(true)));
-
-function start(config) {
-  const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
-  const rvc = new RvcClient(config.baseUrl);
-  const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Stop } });
-  let connection;
-  let room;
-  let capture;
-  let decoder;
-  let audioStream;
-  let relay;
-  let guard;
-  let guardBusy = false;
-  let exPlaying = false;
-  let lastFailure = "";
-  let previousAudio = "";
-  let preparation;
-  let epoch = 0;
-
-  function stopAudio() {
-    epoch++;
-    clearInterval(guard);
-    preparation?.controller.abort();
-    if (relay) previousAudio = audioStatus(relay);
-    relay?.close();
-    relay = undefined;
-    capture?.destroy();
-    capture = undefined;
-    decoder?.delete();
-    decoder = undefined;
-    player.stop(true);
-    audioStream?.destroy();
-    audioStream = undefined;
-    exPlaying = false;
+async function start(config) {
+  const rest = new REST({ version: "10" }).setToken(config.token);
+  const app = await rest.get(Routes.oauth2CurrentApplication());
+  const contentEnabled = Boolean(app.flags & (1 << 18) || app.flags & (1 << 19));
+  const intents = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates];
+  if (contentEnabled) intents.push(GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent);
+  const client = new Client({ intents });
+  const store = new SettingsStore();
+  await store.load();
+  if (config.guildId && config.channelId && !store.get(config.guildId)) {
+    await store.set(config.guildId, { textId: config.channelId, voiceId: config.channelId, mode: "rvc", auto: false });
   }
-
-  function leave() {
-    stopAudio();
-    const previous = connection;
-    connection = undefined;
-    room = undefined;
-    if (previous && previous.state.status !== VoiceConnectionStatus.Destroyed) previous.destroy();
-  }
-
-  function privateRoom(channel) {
-    return Boolean(channel?.type === ChannelType.GuildVoice && channel.guild.available &&
-      channel.permissionsFor(channel.guild.roles.everyone)?.has("ViewChannel") === false &&
-      channel.members.has(config.ownerId) &&
-      [...channel.members.keys()].every((id) => id === config.ownerId || id === client.user.id));
-  }
-
-  function requireReady() {
-    if (connection?.state.status !== VoiceConnectionStatus.Ready || !privateRoom(room)) {
-      throw new CommandError("自分だけの専用VCに入り、先に /voice join を実行してください。");
-    }
-  }
-
-  async function join(guild) {
-    if (connection) {
-      requireReady();
-      return "接続済みです。/voice on で変換を開始できます。";
-    }
-    const requestedAt = epoch;
-    const channel = await guild.channels.fetch(config.channelId, { force: true });
-    if (requestedAt !== epoch) throw new CommandError("接続は取り消されました。");
-    if (!privateRoom(channel)) {
-      throw new CommandError("指定の非公開VCに自分だけで入ってください。@everyone の「チャンネルを見る」は拒否にしてください。");
-    }
-    const perms = channel.permissionsFor(guild.members.me);
-    if (!perms?.has(["ViewChannel", "Connect", "Speak"])) {
-      throw new CommandError("Botに専用VCの「チャンネルを見る」「接続」「発言」を許可してください。");
-    }
-    if (connection) throw new CommandError("接続処理中です。少し待って /voice status を確認してください。");
-    const joined = joinVoiceChannel({
-      guildId: guild.id, channelId: channel.id, adapterCreator: guild.voiceAdapterCreator,
-      selfDeaf: false, selfMute: false,
-    });
-    connection = joined;
-    room = channel;
-    joined.on(VoiceConnectionStatus.Disconnected, () => {
-      if (connection === joined) { lastFailure = "Discord との接続が切れました。"; leave(); }
-    });
-    joined.on(VoiceConnectionStatus.Destroyed, () => {
-      if (connection === joined) { lastFailure = "Discord との音声接続が終了しました。"; leave(); }
-    });
-    joined.on("error", () => {
-      if (connection === joined) { lastFailure = "Discord 音声接続でエラーが発生しました。"; leave(); }
-    });
-    try {
-      await entersState(joined, VoiceConnectionStatus.Ready, 12000);
-      if (connection !== joined) throw new Error("Connection replaced.");
-      requireReady();
-      joined.subscribe(player);
-    } catch {
-      if (connection === joined) leave();
-      throw new CommandError("VCに接続できませんでした。権限と回線を確認してください。");
-    }
-    return "接続しました。まだ音声は受信していません。/voice on で変換、/voice ex で定型音声を再生できます。";
-  }
-
-  async function startLive() {
-    requireReady();
-    stopAudio();
-    const id = epoch;
-    const settings = await rvc.check();
-    if (id !== epoch) throw new CommandError("開始は取り消されました。");
-    requireReady();
-    const chunkMs = settings.chunkMs ?? config.chunkMs;
-    // Discard residual audio in the local converter before opening a new session.
-    if (preparation) await preparation.done.catch(() => {});
-    if (id !== epoch) throw new CommandError("開始は取り消されました。");
-    const controller = new AbortController();
-    const pending = { controller, done: rvc.convert(Buffer.alloc(MONO_FRAME * (chunkMs / 20)), controller.signal) };
-    preparation = pending;
-    try {
-      await pending.done;
-    } finally {
-      if (preparation === pending) preparation = undefined;
-    }
-    if (id !== epoch) throw new CommandError("開始は取り消されました。");
-    requireReady();
-    lastFailure = "";
-    const fail = (message) => {
-      if (id !== epoch) return;
-      lastFailure = message;
-      stopAudio();
-      console.warn(message);
-    };
-    relay = new LiveRelay(
-      rvc, chunkMs,
-      () => fail("RVC変換に失敗したため停止しました。VCClientを確認して /voice on で再開してください。"),
-      config.outputGainDb,
-    );
-    capture = connection.receiver.subscribe(config.ownerId, { end: { behavior: EndBehaviorType.Manual } });
-    decoder = new OpusScript(48000, 2, OpusScript.Application.VOIP);
-    capture.on("data", (packet) => {
-      if (id !== epoch || !privateRoom(room)) return;
-      try {
-        const payload = Buffer.isBuffer(packet) ? packet : packet.payload;
-        if (!Buffer.isBuffer(payload) && !(payload instanceof Uint8Array)) throw new Error("Invalid packet.");
-        relay.receive(decoder.decode(Buffer.from(payload)));
-      } catch {
-        fail("受信音声を復号できなかったため停止しました。");
+  const converter = new Converter(config.baseUrl);
+  const speech = new SpeechService(config, converter);
+  const sessions = new Map();
+  function session(guild) {
+    if (!sessions.has(guild.id)) {
+      if (sessions.size >= 8) {
+        const idle = [...sessions].find(([, s]) => !s.connection && !s.processing);
+        if (!idle) throw new CommandError("このPCの同時接続上限は8サーバーです。少し待ってください。");
+        sessions.delete(idle[0]);
       }
-    });
-    capture.on("error", () => fail("Discordの音声受信が止まりました。"));
-    capture.on("end", () => fail("Discordの音声受信が終了しました。"));
-    audioStream = createLiveOpusStream(() => {
-      if (id !== epoch) return null;
-      if (!privateRoom(room)) {
-        lastFailure = "専用VCの参加者または公開範囲が変わったため停止しました。";
-        leave();
-        return null;
-      }
-      return relay.frame();
-    });
-    player.play(createAudioResource(audioStream, { inputType: StreamType.Opus, silencePaddingFrames: 0 }));
-    guard = setInterval(async () => {
-      if (id !== epoch || guardBusy) return;
-      guardBusy = true;
-      try {
-        const current = await rvc.check();
-        if (current.model !== settings.model || current.chunkMs !== settings.chunkMs) {
-          fail("VCClientでモデルまたは変換設定が切り替わったため停止しました。");
-        }
-      }
-      catch (error) { fail(error instanceof RvcError ? error.message : "VCClientを確認できず停止しました。"); }
-      finally { guardBusy = false; }
-    }, 3000);
-    return "変換を始めました。Discordのマイクをオンにして話してください。停止は /voice off。";
+      sessions.set(guild.id, new GuildSession(client, guild, config, store, converter, speech));
+    }
+    return sessions.get(guild.id);
   }
-
-  async function playEx(name) {
-    requireReady();
-    const id = epoch;
-    const clip = await loadClip(name);
-    if (id !== epoch) throw new CommandError("再生は取り消されました。");
-    requireReady();
-    stopAudio();
-    const frames = function* () {
-      for (let i = 0; i < clip.length; i += STEREO_FRAME) yield clip.subarray(i, i + STEREO_FRAME);
-    };
-    player.play(createAudioResource(Readable.from(frames(), { objectMode: false }), { inputType: StreamType.Raw }));
-    exPlaying = true;
-    return `EX「${name}」を再生します。変換に戻るには /voice on。`;
+  function manager(member) {
+    if (!isManager(member)) throw new CommandError("この設定には「サーバー管理」権限が必要です。");
   }
-
-  player.on(AudioPlayerStatus.Idle, () => {
-    exPlaying = false;
-    if (relay) {
-      lastFailure = "再生が途切れたため変換を停止しました。";
-      stopAudio();
-    }
-  });
-  player.on("error", () => { lastFailure = "音声の再生に失敗しました。"; stopAudio(); });
-
-  client.on(Events.VoiceStateUpdate, (before, after) => {
-    if (!connection || after.guild.id !== config.guildId) return;
-    if (after.id === client.user.id && after.channelId !== config.channelId ||
-        after.id === config.ownerId && after.channelId !== config.channelId ||
-        after.id !== client.user.id && after.id !== config.ownerId && after.channelId === config.channelId) {
-      lastFailure = "参加者またはチャンネルが変わったため停止しました。";
-      leave();
-    }
-  });
-
-  client.on(Events.ChannelUpdate, (_before, after) => {
-    if (!connection || after.id !== config.channelId) return;
-    room = after;
-    if (!privateRoom(room)) {
-      lastFailure = "専用VCの公開範囲が変わったため停止しました。";
-      leave();
-    }
-  });
-
-  client.on(Events.GuildUnavailable, (guild) => {
-    if (connection && guild.id === config.guildId) {
-      lastFailure = "専用サーバーと通信できないため停止しました。";
-      leave();
-    }
-  });
-
   client.on(Events.InteractionCreate, async (i) => {
-    if (!i.isChatInputCommand() || i.commandName !== "voice") return;
-    if (i.guildId !== config.guildId || i.user.id !== config.ownerId) {
-      await i.reply({ content: "このBotは設定した利用者専用です。", flags: MessageFlags.Ephemeral }).catch(() => {});
-      return;
-    }
+    if (!i.isChatInputCommand() || !["voice", "tts"].includes(i.commandName) || !i.inGuild()) return;
     try {
       await i.deferReply({ flags: MessageFlags.Ephemeral });
-      let reply;
-      switch (i.options.getSubcommand()) {
-        case "join": reply = await join(i.guild); break;
-        case "on": reply = await startLive(); break;
-        case "off": stopAudio(); reply = "停止しました。"; break;
-        case "leave": leave(); reply = "退出しました。"; break;
-        case "ex": reply = await playEx(i.options.getString("clip", true)); break;
-        case "list": {
-          const names = await listClips();
-          reply = names.length ? names.slice(0, 30).join(", ") +
-            (names.length > 30 ? `（先頭30件、全${names.length}件）` : "") :
-            "EXがありません。プロジェクトの ex フォルダーに WAV を置いてください。";
-          break;
-        }
-        case "status":
-          reply = `接続: ${connection?.state.status ?? "未接続"} / 音声: ${relay ? "変換中" : exPlaying ? "EX再生中" : "停止"}` +
-            (relay ? `\n${audioStatus(relay)}` : previousAudio ? `\n直前の変換\n${previousAudio}` : "\nこのBotの起動後、まだ変換していません。") +
-            (lastFailure ? `\n前回停止: ${lastFailure}` : "");
-          break;
-        default: reply = "不明な操作です。";
+      const member = await i.guild.members.fetch(i.user.id);
+      const sub = i.options.getSubcommand();
+      if (i.commandName === "voice" && sub === "invite") {
+        manager(member);
+        await i.editReply(`サーバー管理権限のある人が、このリンクから追加できます。\n${inviteUrl(app.id)}\nチャンネル個別の拒否設定は管理者が調整してください。`);
+        return;
       }
-      await i.editReply(reply);
+      const s = session(i.guild);
+      let reply;
+      if (i.commandName === "voice") {
+        switch (sub) {
+          case "setup": {
+            manager(member);
+            const text = await i.guild.channels.fetch(i.options.getChannel("text", true).id);
+            const voice = await i.guild.channels.fetch(i.options.getChannel("vc", true).id);
+            if (![ChannelType.GuildText, ChannelType.GuildVoice].includes(text?.type) || voice?.type !== ChannelType.GuildVoice ||
+                text.guildId !== i.guildId || voice.guildId !== i.guildId) throw new CommandError("このサーバーのテキストチャンネルと通常のVCを指定してください。");
+            const me = await i.guild.members.fetchMe();
+            if (!text.permissionsFor(me)?.has(["ViewChannel", "SendMessages"]) ||
+                !voice.permissionsFor(me)?.has(["ViewChannel", "Connect", "Speak", "SendMessages"])) {
+              throw new CommandError("Botにテキストの閲覧・送信、VCの閲覧・接続・発言・チャット送信を許可してください。");
+            }
+            await s.updateSettings({ textId: text.id, voiceId: voice.id, mode: store.get(i.guildId)?.mode ?? "rvc", auto: false });
+            reply = "設定しました。指定のVCに入り /voice join。文章は /tts say、通常投稿の自動読み上げは /tts on、VC全員の発言を変換するには /voice on。";
+            break;
+          }
+          case "join": reply = await s.join(member); break;
+          case "on": reply = await s.startLive(member); break;
+          case "off": s.requireReady(member); s.requireController(member); s.stop(); reply = "変換と再生を停止しました。"; break;
+          case "leave": s.requireMember(member); s.requireController(member); s.leave(); reply = "退出しました。"; break;
+          case "status": s.requireMember(member); reply = s.status() + `\n通常投稿を読む権限 ${contentEnabled ? "有効" : "Message Content Intentの有効化が必要"}`; break;
+          case "list": {
+            s.requireMember(member);
+            reply = (await listClips()).slice(0, 30).join(", ") || "EXボイスがありません。";
+            break;
+          }
+          case "ex": {
+            s.requireReady(member);
+            const generation = s.generation;
+            const pcm = await loadClip(i.options.getString("clip", true));
+            if (generation !== s.generation) throw new CommandError("再生は取り消されました。");
+            reply = s.enqueue(member, i.channel, { pcm });
+            break;
+          }
+        }
+      } else if (sub === "say") {
+        reply = s.enqueue(member, i.channel, { text: i.options.getString("text", true) });
+      } else {
+        manager(member);
+        if (!s.settings) throw new CommandError("先に /voice setup でチャンネルを設定してください。");
+        if (sub === "on" && !contentEnabled) throw new CommandError("Developer PortalのBotページでMessage Content Intentを有効にし、Botを再起動してください。/tts say は今すぐ使えます。");
+        const settings = { ...s.settings };
+        if (sub === "mode") settings.mode = i.options.getString("voice", true);
+        else settings.auto = sub === "on";
+        await s.updateSettings(settings);
+        reply = sub === "mode" ? `読み上げの声を ${settings.mode} にしました。/voice join で再接続してください。VOICEVOX使用時の表記は「VOICEVOX:ずんだもん」です。` :
+          settings.auto ? "自動読み上げを有効にしました。/voice join で再接続すると、指定チャンネルの同じVCに参加している人の投稿を読みます。" : "自動読み上げを停止しました。";
+      }
+      await i.editReply(reply ?? "操作を確認できませんでした。");
     } catch (error) {
-      const message = error instanceof CommandError || error instanceof RvcError || error instanceof ClipError
-        ? error.message : "操作に失敗しました。接続・権限・VCClientの状態を確認してください。";
-      await i.editReply(message).catch(() => {});
+      const text = /[ぁ-んァ-ヶ一-龯]/.test(error.message) ? error.message : "操作に失敗しました。接続・権限・PCの変換ソフトを確認してください。";
+      if (i.deferred || i.replied) await i.editReply(text).catch(() => {});
     }
   });
-
+  client.on(Events.MessageCreate, async (message) => {
+    if (!message.inGuild() || message.author.bot || message.webhookId || message.system) return;
+    const settings = store.get(message.guildId);
+    if (!settings?.auto || settings.textId !== message.channelId || !speechText(message.content)) return;
+    const s = sessions.get(message.guildId);
+    if (!s?.connection || s.relay || !s.room?.members.has(message.author.id)) return;
+    if (!canReadToRoom(message.channel, s.room, client.user.id)) return;
+    try { s.enqueue(s.room.members.get(message.author.id), message.channel, { text: message.content }); }
+    catch { /* Automatic traffic is bounded without generating reply storms. */ }
+  });
+  client.on(Events.VoiceStateUpdate, (before, after) => sessions.get(after.guild.id)?.voiceChanged(before, after));
+  client.on(Events.ChannelUpdate, (_before, after) => {
+    const s = after.guildId && sessions.get(after.guildId);
+    if (s && [s.settings?.textId, s.settings?.voiceId].includes(after.id)) s.stop("チャンネル設定が変更されたため停止しました。");
+  });
+  client.on(Events.ChannelDelete, (channel) => {
+    const s = channel.guildId && sessions.get(channel.guildId);
+    if (s && [s.settings?.textId, s.settings?.voiceId].includes(channel.id)) s.leave("設定チャンネルが削除されました。");
+  });
+  client.on(Events.GuildRoleUpdate, (_before, role) => {
+    sessions.get(role.guild.id)?.stop("ロール権限が変更されたため停止しました。");
+  });
+  const remove = (guild) => { sessions.get(guild.id)?.leave("サーバーとの接続が終了しました。"); sessions.delete(guild.id); };
+  client.on(Events.GuildUnavailable, remove);
+  client.on(Events.GuildDelete, remove);
+  client.on(Events.Error, () => { for (const s of sessions.values()) s.leave("Discord接続エラーのため停止しました。"); });
   client.once(Events.ClientReady, async () => {
     try {
-      const guild = await client.guilds.fetch(config.guildId);
-      await guild.commands.create(command.toJSON());
-      console.log("準備完了。専用VCに入って /voice join を実行してください。");
+      for (const guild of client.guilds.cache.values()) await guild.commands.set(commands);
+      await client.application.commands.set(commands);
+      console.log(`準備完了。管理者は /voice setup を実行してください。自動読み上げIntent ${contentEnabled ? "有効" : "無効・/tts say は利用可能"}。`);
     } catch {
-      console.error("専用サーバーにコマンドを登録できません。IDと招待方法を確認してください。");
-      leave();
-      client.destroy();
-      process.exitCode = 1;
+      console.error("Discordコマンドの登録に失敗しました。招待と権限を確認してください。");
+      for (const s of sessions.values()) s.leave();
+      client.destroy(); process.exitCode = 1;
     }
   });
-
-  client.on(Events.Error, () => {
-    lastFailure = "Discord 接続でエラーになったため音声を停止しました。";
-    leave();
+  client.on(Events.GuildCreate, (guild) => { guild.commands.set(commands).catch(() => console.warn("新規サーバーへのコマンド登録に失敗しました。")); });
+  for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, () => {
+    for (const s of sessions.values()) s.leave();
+    client.destroy();
   });
-  for (const sig of ["SIGINT", "SIGTERM"]) process.once(sig, () => { leave(); client.destroy(); });
-  return client.login(config.token);
+  await client.login(config.token);
 }
 
-try {
-  await start(readConfig());
-} catch (error) {
-  console.error(error instanceof Error && /[ぁ-んァ-ヶ一-龯]/.test(error.message)
-    ? error.message : "Botの起動に失敗しました。.env とDiscordの接続を確認してください。");
+try { await start(readConfig()); }
+catch (error) {
+  console.error(/[ぁ-んァ-ヶ一-龯]/.test(error.message) ? error.message : "Botの起動に失敗しました。トークンとDiscordのIntent設定を確認してください。");
   process.exitCode = 1;
 }
