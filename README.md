@@ -10,6 +10,8 @@ DiscordのVCにいる人間全員の声を、PC上のRVCにまとめて送り、
 
 [操作と動作確認](H_動作確認手順.md) ／ [仕組み・確認済みの範囲](H_仕組みと動作状況.md)
 
+試作RVCモデルと学習資料は[モデル配布の説明](models/README.md)からダウンロードできます。
+
 ## PC側の準備
 
 Node.js 24.17以降、[w-okada VCClient](https://github.com/w-okada/voice-changer)のRVC対応Windows版、文章読み上げ用のVOICEVOX Engineを用意します。モデルと音声素材は同梱しません。
@@ -63,9 +65,10 @@ PCで npm run invite を実行すると招待リンクが表示されます。�
 | /voice list、/voice ex clip:名前 | EX一覧・再生。LIVE中は先に停止する |
 | /tts say text:文章 | 同じVCの参加者が、設定textから読み上げを追加 |
 | /tts on、/tts off | 管理者が通常投稿の自動読み上げを設定 |
+| /voice yomiage on、/voice yomiage off | /tts on・offと同じ読み上げ切り替え |
 | /tts mode voice:rvc または voicevox | 管理者が読み上げの声を設定 |
 
-/tts on/off/mode の設定保存でも接続を終了するため、設定後は /voice join で呼び直します。自動読み上げは指定textに投稿した、同じVCの人の発言だけを読みます。VCの全聴取者にtextの閲覧権限がある場合に限ります。他Botも聴取者として権限確認します。
+読み上げのON/OFF・声の変更はVC接続を維持し、再生・LIVE・待ち行列を一度停止して反映します。未接続なら /voice join で呼んでください。自動読み上げは指定textに投稿した、同じVCの人の発言だけを読みます。VCの全聴取者にtextの閲覧権限がある場合に限ります。他Botも聴取者として権限確認します。
 
 ## 制限と保護
 

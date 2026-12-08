@@ -75,6 +75,7 @@ test("invite includes voice and text permissions without administrator and comma
   assert.ok(invite.searchParams.get("scope").includes("applications.commands"));
   assert.ok(commands.find((c) => c.name === "voice").options.some((o) => o.name === "setup"));
   assert.ok(commands.find((c) => c.name === "tts").options.some((o) => o.name === "say"));
+  assert.deepEqual(commands.find((c) => c.name === "voice").options.find((o) => o.name === "yomiage").options.map((o) => o.name), ["on", "off"]);
   assert.doesNotThrow(() => readConfig({ DISCORD_TOKEN: "fixture" }));
   assert.throws(() => readConfig({ DISCORD_TOKEN: "fixture", VOICEVOX_URL: "https://external.invalid" }));
 });
@@ -109,6 +110,11 @@ test("settings changes block old-channel joins until persistence settles", async
   fetched({ id: "old", permissionsFor: () => ({ has: () => true }) });
   await assert.rejects(pendingJoin, /取り消され/);
   assert.equal(session.connection, undefined);
+  const connection = { state: { status: "ready" }, destroy: () => assert.fail("TTS settings must keep the VC connection") };
+  session.connection = connection;
+  const toggling = session.updateSettings({ voiceId: "old", auto: true }, { disconnect: false });
+  finish(); await toggling;
+  assert.equal(session.connection, connection);
 });
 
 test("late synthesis is discarded after stopping, with separate queues per guild", async () => {

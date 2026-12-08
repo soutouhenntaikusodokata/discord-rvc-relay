@@ -27,10 +27,11 @@ export class GuildSession {
   }
   get settings() { return this.store.get(this.guild.id); }
   get room() { return this.client.channels.cache.get(this.settings?.voiceId); }
-  async updateSettings(settings) {
+  async updateSettings(settings, { disconnect = true } = {}) {
     if (this.changingSettings) throw new CommandError("設定を保存中です。少し待ってください。");
     this.changingSettings = true;
-    this.leave();
+    if (disconnect) this.leave();
+    else this.stop();
     try { await this.store.set(this.guild.id, settings); }
     finally { this.changingSettings = false; }
   }

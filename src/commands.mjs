@@ -1,6 +1,9 @@
 import { ChannelType, PermissionFlagsBits, SlashCommandBuilder } from "discord.js";
 
 const voice = new SlashCommandBuilder().setName("voice").setDescription("VCの音声変換・接続・サーバー設定").setDMPermission(false);
+voice.addSubcommandGroup((g) => g.setName("yomiage").setDescription("チャットの自動読み上げを切り替える")
+  .addSubcommand((s) => s.setName("on").setDescription("管理者用・自動読み上げを開始"))
+  .addSubcommand((s) => s.setName("off").setDescription("管理者用・自動読み上げを停止")));
 for (const [name, description] of Object.entries({
   join: "設定されたVCにBotを呼ぶ", on: "VCの人間全員の発言を変換する", off: "変換と再生を停止する",
   status: "接続・変換・読み上げキューを確認", list: "EXボイス一覧", leave: "停止してVCから退出",

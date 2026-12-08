@@ -42,6 +42,7 @@ async function start(config) {
       await i.deferReply({ flags: MessageFlags.Ephemeral });
       const member = await i.guild.members.fetch(i.user.id);
       const sub = i.options.getSubcommand();
+      const yomiage = i.commandName === "voice" && i.options.getSubcommandGroup(false) === "yomiage";
       if (i.commandName === "voice" && sub === "invite") {
         manager(member);
         await i.editReply(`サーバー管理権限のある人が、このリンクから追加できます。\n${inviteUrl(app.id)}\nチャンネル個別の拒否設定は管理者が調整してください。`);
@@ -49,7 +50,7 @@ async function start(config) {
       }
       const s = session(i.guild);
       let reply;
-      if (i.commandName === "voice") {
+      if (i.commandName === "voice" && !yomiage) {
         switch (sub) {
           case "setup": {
             manager(member);
@@ -94,9 +95,9 @@ async function start(config) {
         const settings = { ...s.settings };
         if (sub === "mode") settings.mode = i.options.getString("voice", true);
         else settings.auto = sub === "on";
-        await s.updateSettings(settings);
-        reply = sub === "mode" ? `読み上げの声を ${settings.mode} にしました。/voice join で再接続してください。VOICEVOX使用時の表記は「VOICEVOX:ずんだもん」です。` :
-          settings.auto ? "自動読み上げを有効にしました。/voice join で再接続すると、指定チャンネルの同じVCに参加している人の投稿を読みます。" : "自動読み上げを停止しました。";
+        await s.updateSettings(settings, { disconnect: false });
+        reply = sub === "mode" ? `読み上げの声を ${settings.mode} にしました。VOICEVOX使用時の表記は「VOICEVOX:ずんだもん」です。` :
+          settings.auto ? "自動読み上げを有効にしました。指定チャンネルの、同じVCに参加している人の投稿を読みます。未接続なら /voice join で呼んでください。" : "自動読み上げを停止しました。";
       }
       await i.editReply(reply ?? "操作を確認できませんでした。");
     } catch (error) {

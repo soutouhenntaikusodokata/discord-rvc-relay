@@ -17,6 +17,8 @@ PCでVCClientとBotを起動します。文章読み上げにはVOICEVOX Engine�
 
 ## 文章を読み上げる
 
+通常投稿の読み上げは管理者が `/voice yomiage on` で有効、`/voice yomiage off` で無効にできます。既存の `/tts on`・`/tts off` も同じ機能です。切り替え時に再生・待ち行列・LIVEは停止しますが、BotのVC接続は維持します。
+
 1. LIVE中なら /voice off。設定textで /tts say text:こんにちは。
 2. 管理者が /tts mode voice:voicevox → /voice join → /tts say でずんだもんを確認します。
 3. /tts mode voice:rvc → /voice join → /tts say で現在のRVCモデルを通した声を確認します。
